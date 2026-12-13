@@ -74,6 +74,30 @@ de app staat een knop die naar **picazuid@gmail.com** verwijst.
 - Snijranden (bleed) t.o.v. standaard papierformaten
 - Verwijst naar de bestaande bleed/CMYK-tool als het bestand nog niet klaar is
 
+### Wat de logocontrole afkeurt (sinds december 2026)
+
+Naast vervorming, effecten en een niet-egale achtergrond binnen het logo:
+
+- **Logo van een andere taal**: op een Nederlandse flyer moet het
+  Nederlandse logo (HOOP · VERTROUWEN · MOED) staan, niet het Engelse
+  (HOPE · FAITH · COURAGE). Het gevonden logo wordt vergeleken met de
+  referentielogo's van alle talen in `logo_reference/`.
+- **Niet het officiële logo** (nagetekend of aangepast): de vormscore
+  tegen het officiële logo moet minstens 0,80 zijn
+  (`LOGO_OFFICIAL_MIN_SCORE`). Gemeten: officiële logo's 0,87–0,99.
+- **® in plaats van ™**: de vertaalde logo's hebben ™; een ® rechtsonder bij
+  het logo wordt herkend.
+- **Vierkant vlak achter het logo**, zoals een JPG met witte achtergrond op
+  een gekleurde flyer.
+
+Het logo wordt gezocht met cirkeldetectie én door de logo-randen op
+meerdere schalen over de pagina te schuiven, zodat ook logo's zonder
+duidelijke buitenring en logo's in een andere taal gevonden worden.
+
+Testen met eigen voorbeeldflyers (bestandsnamen beginnen met `goed_` of
+`fout_`): `python tools/logo_testset.py /pad/naar/flyers nl`. Zet de
+flyers zelf niet in de repo.
+
 ## Foutmelder ("Klopt de uitslag niet? Meld het")
 
 Onder de uitslag staat een uitklapblok waarmee een gebruiker kan melden dat

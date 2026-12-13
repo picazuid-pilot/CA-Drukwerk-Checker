@@ -162,6 +162,18 @@ LOGO_REFERENCE_SCHEMA_VERSION = 1
 # dus de inkt-drempel ligt bewust lager dan de gat-drempel.
 GAP_COLOR_DIST_THRESHOLD = 40
 GAP_UNIFORM_MIN_FRACTION = 0.65
+
+# Minimale vormscore tegen het officiële logo van de gekozen taal om als
+# "officieel, onveranderd" te tellen. Gemeten op echte flyers: officiële
+# logo's scoren 0,87-0,99; nagetekende logo's en logo's met ® i.p.v. ™
+# 0,62-0,86 (die laatste worden ook apart herkend, zie _detect_registered_mark).
+LOGO_OFFICIAL_MIN_SCORE = 0.80
+# Onder deze score is er geen CA-logo herkend.
+LOGO_FOUND_MIN_SCORE = 0.35
+# Een logo van een andere taal geldt als "andere taal" als het daar minstens
+# zoveel beter op lijkt dan op het logo van de gekozen taal.
+LOGO_WRONG_LANGUAGE_MARGIN = 0.05
+LOGO_WRONG_LANGUAGE_MIN_SCORE = 0.55
 INK_COLOR_DIST_THRESHOLD = 40
 INK_UNIFORM_MIN_FRACTION = 0.35
 ASPECT_RATIO_TOLERANCE = 0.08     # max. 8% afwijking tussen breedte/hoogte-as toegestaan
@@ -452,47 +464,217 @@ def _refine_candidate(page_rgb, cx, cy, r, references, passes=2,
     """
     best_score = -1.0
     best_result = None
+    # Let op: elke sweep rekent vanaf een VASTE basiswaarde (r0/cx0/cy0).
+    # Eerder werd r binnen de lus zelf aangepast, waardoor de volgende stap
+    # vanaf de nieuwe waarde verder schoof en de straal wegliep van het logo.
     for _ in range(passes):
+        r0 = r
         for dr in range(-r_range, r_range + 1, r_step):
-            res = score_logo_candidate(page_rgb, cx, cy, r + dr, references)
+            res = score_logo_candidate(page_rgb, cx, cy, r0 + dr, references)
             if res and res["shape_score"] > best_score:
-                best_score, r, best_result = res["shape_score"], r + dr, res
+                best_score, r, best_result = res["shape_score"], r0 + dr, res
+        cx0 = cx
         for dcx in range(-xy_range, xy_range + 1, xy_step):
-            res = score_logo_candidate(page_rgb, cx + dcx, cy, r, references)
+            res = score_logo_candidate(page_rgb, cx0 + dcx, cy, r, references)
             if res and res["shape_score"] > best_score:
-                best_score, cx, best_result = res["shape_score"], cx + dcx, res
+                best_score, cx, best_result = res["shape_score"], cx0 + dcx, res
+        cy0 = cy
         for dcy in range(-xy_range, xy_range + 1, xy_step):
-            res = score_logo_candidate(page_rgb, cx, cy + dcy, r, references)
+            res = score_logo_candidate(page_rgb, cx, cy0 + dcy, r, references)
             if res and res["shape_score"] > best_score:
-                best_score, cy, best_result = res["shape_score"], cy + dcy, res
+                best_score, cy, best_result = res["shape_score"], cy0 + dcy, res
         r_range = max(4, r_range // 2)
         xy_range = max(2, xy_range // 2)
 
     return best_result, cx, cy, r
 
 
-def verify_logo_in_page(page_rgb_array, references, shape_threshold=0.20):
+# Werkgrootte van het sjabloon bij het zoeken naar het logo over de hele pagina
+_LOCATE_TEMPLATE_SIZE = 96
+
+
+def _locate_logo_candidates(page_rgb, references, n=5):
+    """
+    Zoekt waar op de pagina een CA-logo staat door de randenkaart van de
+    referentielogo's op meerdere schalen over de pagina te schuiven
+    (template matching). Vult de cirkeldetectie (Hough) aan: die mist logo's
+    zonder duidelijke buitenring (bv. wit logo op witte pagina) of kiest een
+    andere cirkel op de flyer. Retourneert [(cx, cy, r), ...] in pagina-
+    coördinaten, beste eerst.
+    """
+    T = _LOCATE_TEMPLATE_SIZE
+    templates = [cv2.resize(r["soft_edges"], (T, T), interpolation=cv2.INTER_AREA) for r in references]
+    gray = cv2.cvtColor(page_rgb, cv2.COLOR_RGB2GRAY)
+    H, W = gray.shape
+    base = 1000.0 / max(H, W)
+    min_dim = min(H, W) * base
+    peaks = []
+    for size in np.geomspace(max(32.0, 0.05 * min_dim), 0.75 * min_dim, 14):
+        f = base * T / size
+        g = cv2.resize(gray, (max(T + 1, int(W * f)), max(T + 1, int(H * f))), interpolation=cv2.INTER_AREA)
+        soft = _soft_edges(_prep_edges(g), k=7)
+        energy = cv2.boxFilter(soft, -1, (T, T), normalize=True)
+        for tmpl in templates:
+            res = cv2.matchTemplate(soft, tmpl, cv2.TM_CCOEFF_NORMED)
+            en = energy[T // 2:T // 2 + res.shape[0], T // 2:T // 2 + res.shape[1]]
+            res[en < 0.35 * float(tmpl.mean())] = -1      # lege vlakken geven anders schijn-treffers
+            res[~np.isfinite(res)] = -1
+            for _ in range(3):
+                _, mv, _, (x, y) = cv2.minMaxLoc(res)
+                if mv < 0.15:
+                    break
+                peaks.append((mv, (x + T / 2) / f, (y + T / 2) / f, (T / 2 / LOGO_REFERENCE_PAD) / f))
+                cv2.rectangle(res, (x - T // 2, y - T // 2), (x + T // 2, y + T // 2), -1, -1)
+    peaks.sort(key=lambda p: -p[0])
+    chosen = []
+    for p in peaks:
+        if all(np.hypot(p[1] - q[1], p[2] - q[2]) > 0.5 * max(p[3], q[3]) for q in chosen):
+            chosen.append(p)
+        if len(chosen) >= n:
+            break
+    return [(cx, cy, r) for _, cx, cy, r in chosen]
+
+
+def _region_shape_scores(page_rgb, cx, cy, r, references):
+    """Vormscore van één vaste plek tegen elke referentie (zonder verfijning)."""
+    h, w = page_rgb.shape[:2]
+    half = int(r * LOGO_REFERENCE_PAD)
+    x0, x1 = max(0, int(cx - half)), min(w, int(cx + half))
+    y0, y1 = max(0, int(cy - half)), min(h, int(cy + half))
+    if x1 - x0 < 20 or y1 - y0 < 20:
+        return []
+    size = LOGO_REFERENCE_FIXED_SIZE
+    reg = cv2.resize(page_rgb[y0:y1, x0:x1], (size, size), interpolation=cv2.INTER_AREA)
+    soft = _soft_edges(_prep_edges(cv2.cvtColor(reg, cv2.COLOR_RGB2GRAY)))
+    out = []
+    for ref in references:
+        try:
+            out.append((float(cv2.matchTemplate(soft, ref["soft_edges"], cv2.TM_CCOEFF_NORMED).max()), ref))
+        except cv2.error:
+            continue
+    return out
+
+
+def _detect_registered_mark(page_rgb, cx, cy, r, paper_color):
+    """
+    Zoekt een ®-teken rechtsonder bij het logo (waar bij de officiële
+    vertaalde logo's het ™-teken staat). Een ® is een rond teken met de R
+    erin: een cirkelvormige vorm met een losse vorm binnen het gat, of (als
+    de R de cirkel raakt) met meerdere gaten. Een O of D heeft maar één leeg
+    gat en telt dus niet. Retourneert True (® gevonden), False of None.
+    """
+    import math
+    H, W = page_rgb.shape[:2]
+    x0, y0 = max(0, int(cx + 0.25 * r)), max(0, int(cy + 0.25 * r))
+    x1, y1 = min(W, int(cx + 1.25 * r)), min(H, int(cy + 1.25 * r))
+    if x1 - x0 < 8 or y1 - y0 < 8 or paper_color is None:
+        return None
+    crop = page_rgb[y0:y1, x0:x1].astype(np.float32)
+    up = max(1, int(round(300 / max(crop.shape[:2]))))
+    crop = cv2.resize(crop, None, fx=up, fy=up, interpolation=cv2.INTER_CUBIC)
+    dist = np.linalg.norm(crop - np.array(paper_color, np.float32), axis=2)
+    ink = (dist > 70).astype(np.uint8) * 255
+    contours, hier = cv2.findContours(ink, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE)
+    if hier is None:
+        return False
+    hier = hier[0]
+    R = r * up
+    for i, c in enumerate(contours):
+        if hier[i][3] != -1:
+            continue
+        (mx, my), mr = cv2.minEnclosingCircle(c)
+        if not (0.025 * R <= mr <= 0.12 * R):
+            continue
+        gx, gy = (mx / up + x0 - cx) / r, (my / up + y0 - cy) / r
+        angle, radius = math.degrees(math.atan2(gy, gx)), math.hypot(gx, gy)
+        if not (15 <= angle <= 70 and 0.55 <= radius <= 1.35):
+            continue
+        area, per = cv2.contourArea(c), cv2.arcLength(c, True)
+        if not per or 4 * math.pi * area / (per * per) < 0.78:
+            continue
+        hole, holes = hier[i][2], 0
+        while hole != -1:
+            if cv2.contourArea(contours[hole]) > 0.01 * area:
+                holes += 1
+                child = hier[hole][2]
+                if child != -1 and cv2.contourArea(contours[child]) > 0.04 * area:
+                    return True
+            hole = hier[hole][0]
+        if holes >= 2:
+            return True
+    return False
+
+
+def _detect_square_box(page_rgb, cx, cy, r, paper_color):
+    """
+    Herkent een vierkant vlak achter het logo, zoals bij een logo dat als JPG
+    met witte vierkante achtergrond op een gekleurde flyer is geplakt. Bij
+    zo'n vierkant hebben de hoeken (diagonaal) de kleur van het vlak, terwijl
+    recht boven/onder/links/rechts al de flyer zelf zichtbaar is.
+    """
+    import math
+    H, W = page_rgb.shape[:2]
+    if paper_color is None:
+        return False
+    paper = np.array(paper_color, float)
+
+    def sample(angle_deg, radius):
+        x = int(cx + radius * r * math.cos(math.radians(angle_deg)))
+        y = int(cy + radius * r * math.sin(math.radians(angle_deg)))
+        if not (0 <= x < W and 0 <= y < H):
+            return None
+        y0, y1, x0, x1 = max(0, y - 2), min(H, y + 3), max(0, x - 2), min(W, x + 3)
+        return np.median(page_rgb[y0:y1, x0:x1].reshape(-1, 3), axis=0)
+
+    for t in (1.12, 1.2, 1.3, 1.45, 1.6):
+        axes = [sample(a, t) for a in (0, 90, 180, 270)]
+        diags = [sample(a, t * 1.15) for a in (45, 135, 225, 315)]
+        if any(v is None for v in axes + diags):
+            continue
+        # Alle vier hoeken hebben de kleur van het vlak, en minstens drie van
+        # de vier zijkanten tonen al een (onderling gelijke) andere kleur.
+        diag_like_paper = all(np.linalg.norm(d - paper) < 35 for d in diags)
+        differing = [a for a in axes if np.linalg.norm(a - paper) > 60]
+        if diag_like_paper and len(differing) >= 3:
+            ref_col = np.median(np.array(differing), axis=0)
+            if sum(np.linalg.norm(a - ref_col) < 50 for a in differing) >= 3:
+                return True
+    return False
+
+
+def verify_logo_in_page(page_rgb_array, references, foreign_references=None):
     """
     Zoekt en verifieert het CA-logo op de pagina.
 
-    Strategie: Hough-cirkeldetectie lokaliseert kandidaten (alle varianten
-    zijn een cirkelvormig zegel); de sterkste paar kandidaten worden daarna
-    lokaal verfijnd (zie _refine_candidate) voor pixel-nauwkeurige uitlijning,
-    en pas op die verfijnde positie wordt de vormscore, de kleur-egaliteit
-    binnen het logo (inkt en 'gaten') en de aspectratio (vervormings-check)
-    definitief bepaald.
+    Strategie:
+      1. Kandidaat-plekken uit twee bronnen: cirkeldetectie (Hough) en het
+         over de pagina schuiven van de logo-randenkaart op meerdere schalen.
+         Daarbij wordt ook met de logo's van andere talen gezocht (meestal
+         het Engelse), zodat een logo in de verkeerde taal óók gevonden wordt.
+      2. De beste kandidaten worden lokaal verfijnd voor pixel-nauwkeurige
+         uitlijning (zie _refine_candidate).
+      3. Op die plek: vormscore tegen het officiële logo van de gekozen taal
+         en tegen alle andere talen, kleur-egaliteit binnen het logo (inkt en
+         'gaten'), vervorming, ®-teken i.p.v. ™, en een vierkant vlak achter
+         het logo.
 
-    Retourneert een resultaat-dict (zie 'found'/'compliant' voor de twee
-    kernvragen: staat het logo er, en is het onveranderd gebruikt).
+    Retourneert een resultaat-dict ('found'/'compliant' zijn de kernvragen:
+    staat er een CA-logo, en is het het officiële logo, onveranderd gebruikt).
     """
     empty = {
         "found": False, "compliant": False, "shape_score": 0.0,
         "reference_name": None, "gap_uniform": None, "gap_fraction": None,
         "ink_uniform": None, "ink_fraction": None, "aspect_ok": None,
-        "aspect_ratio": None, "bbox": None,
+        "aspect_ratio": None, "bbox": None, "official_shape": None,
+        "wrong_language": None, "other_language": None, "other_language_score": None,
+        "registered_mark": None, "square_box": None,
     }
     if not references:
         return empty
+    foreign_references = foreign_references or []
+    # Voor het zoeken: eigen taal + Engels (het meest voorkomende 'verkeerde'
+    # logo). Alle andere talen worden pas op de gevonden plek vergeleken.
+    search_refs = references + [r for r in foreign_references if r.get("lang") == "en"]
 
     page_gray = cv2.cvtColor(page_rgb_array, cv2.COLOR_RGB2GRAY)
     page_h, page_w = page_gray.shape
@@ -513,65 +695,84 @@ def verify_logo_in_page(page_rgb_array, references, shape_threshold=0.20):
         minDist=int(work_w * 0.06), param1=80, param2=35,
         minRadius=int(work_w * 0.015), maxRadius=int(work_w * 0.45),
     )
-
-    if circles is None:
+    inv_scale = 1.0 / scale_factor
+    candidates = _locate_logo_candidates(page_rgb_array, search_refs, n=5)
+    if circles is not None:
+        candidates += [(cx * inv_scale, cy * inv_scale, r * inv_scale) for cx, cy, r in circles[0][:7]]
+    if not candidates:
         return empty
 
-    # Hough zoekt op de verkleinde 'work_rgb' voor snelheid, maar de fijne
-    # inktlijnen verliezen daarbij te veel brondetail voor betrouwbare
-    # kleursampling (een paar pixels afwijking op verkleinde schaal is
-    # proportioneel een veel grotere fout). Daarom worden de kandidaten
-    # teruggerekend naar de ORIGINELE resolutie, en gebeurt de verfijning +
-    # definitieve scoring daar.
-    #
-    # Tweetraps-verfijning voor de snelheid: eerst een GOEDKOPE, grove
-    # verfijning (1 pas, grote stappen) op alle kandidaten om te bepalen
-    # welke overtuigend de beste is, en pas daarna de DURE, fijne verfijning
-    # (2 passen, kleine stappen — nodig voor pixel-nauwkeurige inktsampling)
-    # op alleen die ene winnaar. Dat scheelt een veelvoud aan rekentijd t.o.v.
-    # iedere kandidaat meteen fijn verfijnen.
-    TOP_N_TO_REFINE = 12
-    inv_scale = 1.0 / scale_factor
-
+    # Tweetraps-verfijning: eerst grof op alle kandidaten, daarna fijn op
+    # alleen de winnaar (met alleen de referenties van de winnende taal).
     coarse_best = None
-    for cx, cy, r in circles[0][:TOP_N_TO_REFINE]:
-        full_cx, full_cy, full_r = cx * inv_scale, cy * inv_scale, r * inv_scale
+    for full_cx, full_cy, full_r in candidates:
         coarse, rcx, rcy, rr = _refine_candidate(
-            page_rgb_array, full_cx, full_cy, full_r, references,
-            passes=1, r_range=max(16, int(full_r * 0.15)), r_step=4,
+            page_rgb_array, full_cx, full_cy, full_r, search_refs,
+            passes=1, r_range=max(16, int(full_r * 0.25)), r_step=max(3, int(full_r * 0.04)),
             xy_range=max(6, int(full_r * 0.06)), xy_step=3,
         )
         if coarse is not None and (coarse_best is None or coarse["shape_score"] > coarse_best[0]["shape_score"]):
             coarse_best = (coarse, rcx, rcy, rr)
-
     if coarse_best is None:
         return empty
 
-    _, cx0, cy0, r0 = coarse_best
-    best, _, _, _ = _refine_candidate(page_rgb_array, cx0, cy0, r0, references, passes=2)
-    if best is not None:
-        best["_scale_factor"] = 1.0  # bbox van 'best' staat al in volledige-resolutie-coördinaten
+    coarse, cx0, cy0, r0 = coarse_best
+    winner_lang = next((r.get("lang") for r in search_refs if r["name"] == coarse["reference_name"]), None)
+    fine_refs = [r for r in search_refs if r.get("lang") == winner_lang] or search_refs
+    _, fcx, fcy, fr = _refine_candidate(page_rgb_array, cx0, cy0, r0, fine_refs, passes=2)
 
+    # Op de definitieve plek: beoordelen tegen het logo van de GEKOZEN taal
+    best = score_logo_candidate(page_rgb_array, fcx, fcy, fr, references)
     if best is None:
         return empty
+    own_score = best["shape_score"]
 
-    found = best["shape_score"] >= shape_threshold
-    compliant = bool(found and best["gap_uniform"] and best["ink_uniform"] and best["aspect_ok"])
+    other_lang, other_score = None, None
+    if foreign_references:
+        scored = _region_shape_scores(page_rgb_array, fcx, fcy, fr, foreign_references)
+        if scored:
+            other_score, other_ref = max(scored, key=lambda t: t[0])
+            other_lang = other_ref.get("lang")
+    any_score = max(own_score, other_score or 0.0)
 
-    bx, by, bw, bh = best["bbox"]
-    sf = best["_scale_factor"]
-    bbox_full = (int(bx / sf), int(by / sf), int(bw / sf), int(bh / sf))
+    found = any_score >= LOGO_FOUND_MIN_SCORE
+    wrong_language = bool(
+        other_score is not None
+        and other_score >= LOGO_WRONG_LANGUAGE_MIN_SCORE
+        and other_score > own_score + LOGO_WRONG_LANGUAGE_MARGIN
+    )
+    official_shape = own_score >= LOGO_OFFICIAL_MIN_SCORE
+
+    expected_mark = next((r["mark"] for r in references if r["name"] == best["reference_name"]), "tm")
+    registered = None
+    square_box = None
+    if found:
+        if expected_mark == "tm":
+            registered = _detect_registered_mark(page_rgb_array, fcx, fcy, fr, best.get("gap_color"))
+        square_box = _detect_square_box(page_rgb_array, fcx, fcy, fr, best.get("gap_color"))
+
+    compliant = bool(
+        found and official_shape and not wrong_language
+        and best["gap_uniform"] and best["ink_uniform"] and best["aspect_ok"]
+        and not registered and not square_box
+    )
 
     return {
         "found": found, "compliant": compliant,
-        "shape_score": round(best["shape_score"], 3),
+        "shape_score": round(own_score, 3),
         "reference_name": best["reference_name"],
         "gap_uniform": best["gap_uniform"], "gap_fraction": best["gap_fraction"],
         "gap_color": best["gap_color"],
         "ink_uniform": best["ink_uniform"], "ink_fraction": best["ink_fraction"],
         "ink_color": best["ink_color"],
         "aspect_ok": best["aspect_ok"], "aspect_ratio": best["aspect_ratio"],
-        "bbox": bbox_full,
+        "bbox": best["bbox"],
+        "official_shape": official_shape,
+        "wrong_language": wrong_language,
+        "other_language": other_lang if wrong_language else None,
+        "other_language_score": round(other_score, 3) if other_score is not None else None,
+        "registered_mark": registered,
+        "square_box": square_box,
     }
 
 
@@ -982,7 +1183,23 @@ def get_logo_references(lang: str):
     goedkoop om code-matig de moeite van cachen waard te zijn.
     """
     folder_name = get_language_config(lang).get("logo_folder", lang)
-    return load_logo_references(LOGO_REFERENCE_ROOT / folder_name)
+    # Kopieën met de taal erbij: de gecachete dicts zelf blijven ongemoeid.
+    return [dict(r, lang=lang) for r in load_logo_references(LOGO_REFERENCE_ROOT / folder_name)]
+
+
+def get_foreign_logo_references(lang: str):
+    """Referentielogo's van alle ANDERE talen, om een logo in de verkeerde
+    taal te herkennen (bv. het Engelse HOPE FAITH COURAGE-logo op een
+    Nederlandse flyer)."""
+    own_folder = get_language_config(lang).get("logo_folder", lang)
+    seen, refs = {own_folder}, []
+    for code in LANGUAGES:
+        folder = get_language_config(code).get("logo_folder", code)
+        if folder in seen:
+            continue
+        seen.add(folder)
+        refs += [dict(r, lang=code) for r in load_logo_references(LOGO_REFERENCE_ROOT / folder)]
+    return refs
 
 
 def compute_overall_percent(results) -> int:
@@ -1006,7 +1223,13 @@ def compute_overall_percent(results) -> int:
     if logo.get("compliant"):
         logo_score = 100.0
     elif logo.get("found"):
-        sub_checks = [logo.get("gap_uniform"), logo.get("ink_uniform"), logo.get("aspect_ok")]
+        sub_checks = [
+            logo.get("gap_uniform"), logo.get("ink_uniform"), logo.get("aspect_ok"),
+            logo.get("official_shape"),
+            None if logo.get("wrong_language") is None else not logo["wrong_language"],
+            None if logo.get("registered_mark") is None else not logo["registered_mark"],
+            None if logo.get("square_box") is None else not logo["square_box"],
+        ]
         known = [c for c in sub_checks if c is not None]
         logo_score = (sum(1 for c in known if c) / len(known) * 100) if known else 50.0
     else:
@@ -1061,7 +1284,7 @@ def analyze_file(uploaded_file, lang: str, ai_config=None, preloaded=None):
             "note": f"Geen referentie-PDF's gevonden in 'logo_reference/{lang_config['logo_folder']}/'.",
         }
     else:
-        results["logo"] = verify_logo_in_page(page_array, references)
+        results["logo"] = verify_logo_in_page(page_array, references, get_foreign_logo_references(lang))
 
     # --- 2. OCR ---
     tesseract_lang = TESSERACT_LANG.get(lang, "eng")
@@ -1484,6 +1707,20 @@ def main():
                 if logo.get("aspect_ratio") is not None else t("logo_aspect_detail_unknown", lang)
             )
             render_check_line("", t("logo_aspect_label", lang), bool(aspect_ok), aspect_detail)
+
+            if logo.get("wrong_language"):
+                other = logo.get("other_language")
+                render_check_line("", t("logo_language_label", lang), False,
+                                  t("logo_language_wrong", lang, other=LANGUAGES.get(other, other or "?")))
+            elif logo.get("official_shape") is not None:
+                render_check_line("", t("logo_official_label", lang), bool(logo["official_shape"]),
+                                  t("logo_official_detail", lang, pct=_logo_score_to_percent(logo["shape_score"])))
+            if logo.get("registered_mark") is not None:
+                render_check_line("", t("logo_mark_label", lang), not logo["registered_mark"],
+                                  t("logo_mark_wrong", lang) if logo["registered_mark"] else "")
+            if logo.get("square_box") is not None:
+                render_check_line("", t("logo_box_label", lang), not logo["square_box"],
+                                  t("logo_box_wrong", lang) if logo["square_box"] else "")
 
             if not logo["compliant"]:
                 st.warning(t("logo_noncompliant_warning", lang))

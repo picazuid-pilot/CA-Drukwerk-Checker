@@ -182,8 +182,9 @@ UI_STRINGS["nl"] = {
     "sidebar_requirements_header": "### 📝 Eisen voor goedkeuring",
     "sidebar_requirements_body": (
         "**Verplicht:**\n"
-        "- ✅ Officieel logo, ONVERANDERD gebruikt: geen vervorming/andere verhoudingen, geen effecten, "
-        "en zowel de inkt als de achtergrond binnen de buitenste cirkel in 1 egale kleur\n"
+        "- ✅ Officieel logo in de taal van de flyer (Nederlands: HOOP · VERTROUWEN · MOED met ™, niet ®), "
+        "ONVERANDERD gebruikt: niet nagetekend, geen vervorming/andere verhoudingen, geen effecten, "
+        "geen vierkant vlak erachter, en zowel de inkt als de achtergrond binnen de buitenste cirkel in 1 egale kleur\n"
         "- ✅ De verplichte traditie-zin (correct)\n"
         "- ✅ Correcte hulplijn/e-mail/website, *indien vermeld*\n\n"
         "**Aanbevolen (indien van toepassing):**\n"
@@ -214,7 +215,15 @@ UI_STRINGS["nl"] = {
     "logo_aspect_label": "Geen vervorming — juiste verhoudingen (cirkelvormig)",
     "logo_aspect_detail_known": "as-verhouding {ratio}",
     "logo_aspect_detail_unknown": "kon niet worden bepaald",
-    "logo_noncompliant_warning": "⚠️ Het logo is gevonden, maar wijkt af van het officiële ontwerp (zie bovenstaande deelcontroles). Volgens de merkrichtlijnen mag het logo niet vervormd, voorzien van effecten, of op een niet-egale achtergrond geplaatst worden.",
+    "logo_language_label": "Logo in de taal van de flyer",
+    "logo_language_wrong": "dit lijkt het logo van een andere taal ({other}); gebruik het officiële logo in de taal van de flyer",
+    "logo_official_label": "Officieel logo (niet nagetekend of aangepast)",
+    "logo_official_detail": "lijkt voor {pct}% op het officiële logo",
+    "logo_mark_label": "™-teken (geen ®)",
+    "logo_mark_wrong": "er staat een ® bij het logo; het officiële vertaalde logo heeft ™",
+    "logo_box_label": "Geen vierkant vlak achter het logo",
+    "logo_box_wrong": "het logo staat op een vierkant vlak (bv. een JPG met witte achtergrond); gebruik het logo met transparante achtergrond",
+    "logo_noncompliant_warning": "⚠️ Het logo is gevonden, maar wijkt af van het officiële ontwerp (zie bovenstaande deelcontroles). Volgens de merkrichtlijnen moet het het officiële logo in de taal van de flyer zijn (met ™), en mag het niet vervormd, nagetekend, voorzien van effecten, op een vierkant vlak of op een niet-egale achtergrond geplaatst worden. Officiële logo's: https://cawscit.github.io/logo-finder/",
     "sentence_label": "Verplichte traditie-zin",
     "sentence_ok_detail": "correct aanwezig",
     "sentence_typo_detail": "wijkt af op onderstaande punten",
@@ -300,8 +309,9 @@ UI_STRINGS["en"] = {
     "sidebar_requirements_header": "### 📝 Approval requirements",
     "sidebar_requirements_body": (
         "**Required:**\n"
-        "- ✅ Official logo, used UNCHANGED: no distortion/different proportions, no effects, "
-        "and both the ink and the background within the outer circle in 1 flat colour\n"
+        "- ✅ Official logo in the flyer's language, used UNCHANGED: not redrawn, no distortion/different "
+        "proportions, no effects, no square box behind it, and both the ink and the background within the "
+        "outer circle in 1 flat colour\n"
         "- ✅ The required tradition sentence (correct)\n"
         "- ✅ Correct helpline/email/website, *if listed*\n\n"
         "**Recommended (where applicable):**\n"
@@ -332,7 +342,15 @@ UI_STRINGS["en"] = {
     "logo_aspect_label": "No distortion — correct proportions (circular)",
     "logo_aspect_detail_known": "axis ratio {ratio}",
     "logo_aspect_detail_unknown": "could not be determined",
-    "logo_noncompliant_warning": "⚠️ The logo was found, but deviates from the official design (see the checks above). Per the brand guidelines, the logo must not be distorted, have effects applied, or sit on a non-flat background.",
+    "logo_language_label": "Logo in the flyer's language",
+    "logo_language_wrong": "this looks like the logo of another language ({other}); use the official logo in the flyer's language",
+    "logo_official_label": "Official logo (not redrawn or altered)",
+    "logo_official_detail": "{pct}% similar to the official logo",
+    "logo_mark_label": "™ mark (not ®)",
+    "logo_mark_wrong": "there is a ® next to the logo; the official translated logo has ™",
+    "logo_box_label": "No square box behind the logo",
+    "logo_box_wrong": "the logo sits on a square box (e.g. a JPG with a white background); use the logo with a transparent background",
+    "logo_noncompliant_warning": "⚠️ The logo was found, but deviates from the official design (see the checks above). Per the brand guidelines, it must be the official logo in the flyer's language, and must not be distorted, redrawn, have effects applied, sit on a square box, or sit on a non-flat background. Official logos: https://cawscit.github.io/logo-finder/",
     "sentence_label": "Required tradition sentence",
     "sentence_ok_detail": "correctly present",
     "sentence_typo_detail": "deviates on the points below",
