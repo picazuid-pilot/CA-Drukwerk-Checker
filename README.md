@@ -84,11 +84,20 @@ Naast vervorming, effecten en een niet-egale achtergrond binnen het logo:
   referentielogo's van alle talen in `logo_reference/`.
 - **Niet het officiële logo** (nagetekend of aangepast): de vormscore
   tegen het officiële logo moet minstens 0,80 zijn
-  (`LOGO_OFFICIAL_MIN_SCORE`). Gemeten: officiële logo's 0,87–0,99.
+  (`LOGO_OFFICIAL_MIN_SCORE`). Gemeten op echte flyers: officiële logo's
+  0,88–0,99. De vorm wordt alleen binnen de cirkel van het logo vergeleken,
+  zodat drukte direct naast het logo niet meetelt.
 - **® in plaats van ™**: de vertaalde logo's hebben ™; een ® rechtsonder bij
   het logo wordt herkend.
 - **Vierkant vlak achter het logo**, zoals een JPG met witte achtergrond op
   een gekleurde flyer.
+
+Inkt-egaliteit telt mengkleuren tussen inkt en achtergrond (anti-aliasing
+bij kleine logo's en dunne witte letters op een groen vlak) als in orde.
+
+Meting december 2026 (Nederlands): 19/19 goedgekeurde echte flyers en 24/24
+testflyers goedgekeurd; 19/20 afgekeurde voorbeeldflyers afgekeurd (de 20e
+had wel het juiste logo, en was om een andere reden fout).
 
 Het logo wordt gezocht met cirkeldetectie én door de logo-randen op
 meerdere schalen over de pagina te schuiven, zodat ook logo's zonder

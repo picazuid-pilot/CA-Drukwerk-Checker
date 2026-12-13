@@ -326,6 +326,36 @@ def _color_uniformity(pixels_rgb, close_thresh):
     return fraction_close, median_color.astype(int).tolist()
 
 
+def _ink_uniformity(ink_pixels, gap_color, close_thresh=INK_COLOR_DIST_THRESHOLD):
+    """
+    Is de inkt van het logo 1 egale kleur? Net als _color_uniformity, maar
+    tolerant voor anti-aliasing: bij dunne lijnen (kleine logo's, JPEG,
+    witte letters op een groen vlak) zijn veel inktpixels een MENGKLEUR van
+    inkt en achtergrond. Die liggen kleurkundig op de rechte lijn tussen de
+    twee kleuren en tellen hier als in orde. Effecten zoals een verloop,
+    schaduw of foto geven kleuren buiten die lijn en tellen niet mee.
+    """
+    if gap_color is None or len(ink_pixels) < 20:
+        return _color_uniformity(ink_pixels, close_thresh)
+    px = ink_pixels.astype(float)
+    g = np.array(gap_color, float)
+    d = np.linalg.norm(px - g, axis=1)
+    strong = px[d >= max(close_thresh, np.percentile(d, 70))]
+    if len(strong) < 10:
+        return _color_uniformity(ink_pixels, close_thresh)
+    ink = np.median(strong, axis=0)
+    axis = ink - g
+    n2 = float(axis @ axis)
+    if n2 < close_thresh ** 2:
+        return _color_uniformity(ink_pixels, close_thresh)
+    t = np.clip(((px - g) @ axis) / n2, 0.0, 1.2)
+    residual = np.linalg.norm(px - (g + t[:, None] * axis), axis=1)
+    considered = t >= 0.25            # pixels die vooral achtergrond zijn (uitlijning) niet meetellen
+    if considered.sum() < 10:
+        return _color_uniformity(ink_pixels, close_thresh)
+    return float((residual[considered] < close_thresh).mean()), ink.astype(int).tolist()
+
+
 def _aspect_ratio_check(region_gray, tolerance=ASPECT_RATIO_TOLERANCE):
     """
     Controleert of de gevonden logo-regio niet is uitgerekt/vervormd: fit een
@@ -392,6 +422,28 @@ def _refine_circle_candidate(page_gray, cx, cy, r, pad=1.3):
     return x0 + ccx, y0 + ccy, rr
 
 
+_SHAPE_MASK_CACHE = {}
+
+
+def _shape_mask(size=LOGO_REFERENCE_FIXED_SIZE, pad=LOGO_REFERENCE_PAD, margin=1.06):
+    """Ronde maskerkaart: vormvergelijking alleen binnen (net iets ruimer dan)
+    de buitenste cirkel van het logo. Zo telt drukte op de flyer direct naast
+    het logo (zuurstokken, tekst, de rand van een vlak) niet mee."""
+    key = (size, pad, margin)
+    if key not in _SHAPE_MASK_CACHE:
+        yy, xx = np.mgrid[0:size, 0:size]
+        c = (size - 1) / 2.0
+        r = size / 2.0 / pad * margin
+        _SHAPE_MASK_CACHE[key] = ((xx - c) ** 2 + (yy - c) ** 2 <= r * r).astype(np.float32)
+    return _SHAPE_MASK_CACHE[key]
+
+
+def _masked_shape_score(region_soft, ref_soft):
+    mask = _shape_mask(region_soft.shape[0])
+    result = cv2.matchTemplate(region_soft * mask, ref_soft * mask, cv2.TM_CCOEFF_NORMED)
+    return float(result[0, 0]) if result.size == 1 else float(result.max())
+
+
 def score_logo_candidate(page_rgb, cx, cy, r, references, pad=LOGO_REFERENCE_PAD,
                           fixed_size=LOGO_REFERENCE_FIXED_SIZE):
     """
@@ -416,15 +468,14 @@ def score_logo_candidate(page_rgb, cx, cy, r, references, pad=LOGO_REFERENCE_PAD
     best = None
     for ref in references:
         try:
-            result = cv2.matchTemplate(region_soft, ref["soft_edges"], cv2.TM_CCOEFF_NORMED)
-            shape_score = float(result[0, 0]) if result.size == 1 else float(result.max())
+            shape_score = _masked_shape_score(region_soft, ref["soft_edges"])
         except cv2.error:
             continue
 
         gap_pixels = region_rgb_resized[ref["gap_mask"]]
         ink_pixels = region_rgb_resized[ref["ink_mask"]]
         gap_fraction, gap_color = _color_uniformity(gap_pixels, GAP_COLOR_DIST_THRESHOLD)
-        ink_fraction, ink_color = _color_uniformity(ink_pixels, INK_COLOR_DIST_THRESHOLD)
+        ink_fraction, ink_color = _ink_uniformity(ink_pixels, gap_color)
 
         candidate_result = {
             "reference_name": ref["name"], "shape_score": shape_score,
@@ -549,7 +600,7 @@ def _region_shape_scores(page_rgb, cx, cy, r, references):
     out = []
     for ref in references:
         try:
-            out.append((float(cv2.matchTemplate(soft, ref["soft_edges"], cv2.TM_CCOEFF_NORMED).max()), ref))
+            out.append((_masked_shape_score(soft, ref["soft_edges"]), ref))
         except cv2.error:
             continue
     return out
@@ -605,7 +656,7 @@ def _detect_registered_mark(page_rgb, cx, cy, r, paper_color):
     return False
 
 
-def _detect_square_box(page_rgb, cx, cy, r, paper_color):
+def _detect_square_box(page_rgb, cx, cy, r, paper_color, ink_color=None):
     """
     Herkent een vierkant vlak achter het logo, zoals bij een logo dat als JPG
     met witte vierkante achtergrond op een gekleurde flyer is geplakt. Bij
@@ -634,7 +685,11 @@ def _detect_square_box(page_rgb, cx, cy, r, paper_color):
         # Alle vier hoeken hebben de kleur van het vlak, en minstens drie van
         # de vier zijkanten tonen al een (onderling gelijke) andere kleur.
         diag_like_paper = all(np.linalg.norm(d - paper) < 35 for d in diags)
-        differing = [a for a in axes if np.linalg.norm(a - paper) > 60]
+        # De zijkanten moeten echt de flyer tonen: niet de achtergrond- of
+        # inktkleur van het logo zelf (bv. een buitenste groene ring).
+        ink = np.array(ink_color, float) if ink_color is not None else None
+        differing = [a for a in axes if np.linalg.norm(a - paper) > 60
+                     and (ink is None or np.linalg.norm(a - ink) > 60)]
         if diag_like_paper and len(differing) >= 3:
             ref_col = np.median(np.array(differing), axis=0)
             if sum(np.linalg.norm(a - ref_col) < 50 for a in differing) >= 3:
@@ -718,18 +773,40 @@ def verify_logo_in_page(page_rgb_array, references, foreign_references=None):
 
     coarse, cx0, cy0, r0 = coarse_best
     winner_lang = next((r.get("lang") for r in search_refs if r["name"] == coarse["reference_name"]), None)
-    fine_refs = [r for r in search_refs if r.get("lang") == winner_lang] or search_refs
-    _, fcx, fcy, fr = _refine_candidate(page_rgb_array, cx0, cy0, r0, fine_refs, passes=2)
 
-    # Op de definitieve plek: beoordelen tegen het logo van de GEKOZEN taal
-    best = score_logo_candidate(page_rgb_array, fcx, fcy, fr, references)
+    # Fijne uitlijning op het logo van de GEKOZEN taal, en daar beoordelen.
+    # Zo wordt het eigen logo altijd op zijn best passende plek gemeten, ook
+    # als een logo van een andere taal bij het grove zoeken net hoger scoorde.
+    # Eerst grootte én positie tegelijk op een kleine roosterzoektocht (de
+    # stapsgewijze verfijning hieronder kan anders vastlopen als zowel de
+    # straal als de positie er een paar procent naast zitten), dan fijn.
+    gbest, gcx, gcy, gr = -1.0, cx0, cy0, r0
+    for f in (0.9, 0.95, 1.0, 1.05, 1.1):
+        for dx in (-0.06, 0.0, 0.06):
+            for dy in (-0.06, 0.0, 0.06):
+                res = score_logo_candidate(page_rgb_array, cx0 + dx * r0, cy0 + dy * r0, r0 * f, references)
+                if res and res["shape_score"] > gbest:
+                    gbest, gcx, gcy, gr = res["shape_score"], cx0 + dx * r0, cy0 + dy * r0, r0 * f
+    best, fcx, fcy, fr = _refine_candidate(
+        page_rgb_array, gcx, gcy, gr, references, passes=3,
+        r_range=max(6, int(gr * 0.06)), r_step=max(1, int(gr * 0.01)),
+        xy_range=max(4, int(gr * 0.04)), xy_step=max(1, int(gr * 0.01)),
+    )
     if best is None:
         return empty
     own_score = best["shape_score"]
 
     other_lang, other_score = None, None
     if foreign_references:
-        scored = _region_shape_scores(page_rgb_array, fcx, fcy, fr, foreign_references)
+        if winner_lang is not None and winner_lang != references[0].get("lang"):
+            # Grof won een andere taal: ook die eerlijk fijn uitlijnen.
+            win_refs = [r for r in search_refs if r.get("lang") == winner_lang]
+            _, ocx, ocy, orr = _refine_candidate(page_rgb_array, cx0, cy0, r0, win_refs, passes=2)
+        else:
+            ocx, ocy, orr = fcx, fcy, fr
+        scored = _region_shape_scores(page_rgb_array, ocx, ocy, orr, foreign_references)
+        if fr != orr or fcx != ocx or fcy != ocy:
+            scored += _region_shape_scores(page_rgb_array, fcx, fcy, fr, foreign_references)
         if scored:
             other_score, other_ref = max(scored, key=lambda t: t[0])
             other_lang = other_ref.get("lang")
@@ -749,7 +826,8 @@ def verify_logo_in_page(page_rgb_array, references, foreign_references=None):
     if found:
         if expected_mark == "tm":
             registered = _detect_registered_mark(page_rgb_array, fcx, fcy, fr, best.get("gap_color"))
-        square_box = _detect_square_box(page_rgb_array, fcx, fcy, fr, best.get("gap_color"))
+        square_box = _detect_square_box(page_rgb_array, fcx, fcy, fr, best.get("gap_color"),
+                                        best.get("ink_color"))
 
     compliant = bool(
         found and official_shape and not wrong_language
