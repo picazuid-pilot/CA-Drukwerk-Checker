@@ -31,9 +31,15 @@ import streamlit as st
 from PIL import Image
 import cv2
 
+import importlib
 import i18n
 import foutmelder
-from i18n import LANGUAGES, DEFAULT_LANGUAGE, TESSERACT_LANG, get_language_config, t
+# Streamlit houdt geïmporteerde modules in het geheugen. Na een update op
+# Streamlit Cloud kon app.py daardoor nieuw zijn en i18n.py nog oud (je zag
+# dan ruwe sleutels zoals 'logo_official_label'). Opnieuw laden is goedkoop.
+i18n = importlib.reload(i18n)
+foutmelder = importlib.reload(foutmelder)
+from i18n import LANGUAGES, DEFAULT_LANGUAGE, TESSERACT_LANG, get_language_config, t  # noqa: E402
 
 # ---- Optionele afhankelijkheden -------------------------------------------------
 try:
@@ -986,8 +992,20 @@ def check_location(full_text: str) -> dict:
     has_postcode = bool(re.search(r"\b\d{4}\s?[A-Za-z]{2}\b", full_text))
     has_zoom = bool(re.search(r"zoom\.us|meet\.google|teams\.microsoft|jitsi", full_text, re.IGNORECASE))
     has_keyword = bool(re.search(r"\b(adres|locatie|zaal|straat|plein|laan)\b", full_text, re.IGNORECASE))
-    found = has_postcode or has_zoom or has_keyword
-    return {"found": found, "postcode": has_postcode, "zoomlink": has_zoom, "keyword": has_keyword}
+    # Straatnaam met huisnummer, bv. "Loevesteinlaan 4", "Talmaweg 121",
+    # "Verdronkenoord 44", "Escamplaan 61F" (ook in hoofdletters).
+    has_street = bool(re.search(
+        r"\b[A-Za-zÀ-ÿ'.-]*(straat|laan|weg|plein|kade|singel|gracht|dijk|park|hof|plantsoen|steeg|"
+        r"dreef|pad|markt|baan|ring|wal|haven|veld|erf|oord|plaats|boulevard|allee|dam|zijde|"
+        r"street|road|avenue|lane|square)\s+\d{1,4}\s?[a-zA-Z]?\b",
+        full_text, re.IGNORECASE))
+    # Zoom-gegevens zonder link, bv. "Meeting ID: 899 7197 1623" of "Zoom: 899.719.716.23"
+    has_meeting_id = bool(re.search(
+        r"(meeting[\s-]*id|zoom(\s*id)?)\s*[:.]?\s*\d{3}[\s.]?\d{2,4}[\s.]?\d{2,4}",
+        full_text, re.IGNORECASE))
+    found = has_postcode or has_zoom or has_keyword or has_street or has_meeting_id
+    return {"found": found, "postcode": has_postcode, "zoomlink": has_zoom, "keyword": has_keyword,
+            "street": has_street, "meeting_id": has_meeting_id}
 
 
 def check_date_time(full_text: str) -> dict:
@@ -1297,21 +1315,7 @@ def compute_overall_percent(results) -> int:
     als je zwakste verplichte controle. Gebruikt om de banner in te delen:
     <=60% rood, 60-90% geel, >=90% groen.
     """
-    logo = results["logo"]
-    if logo.get("compliant"):
-        logo_score = 100.0
-    elif logo.get("found"):
-        sub_checks = [
-            logo.get("gap_uniform"), logo.get("ink_uniform"), logo.get("aspect_ok"),
-            logo.get("official_shape"),
-            None if logo.get("wrong_language") is None else not logo["wrong_language"],
-            None if logo.get("registered_mark") is None else not logo["registered_mark"],
-            None if logo.get("square_box") is None else not logo["square_box"],
-        ]
-        known = [c for c in sub_checks if c is not None]
-        logo_score = (sum(1 for c in known if c) / len(known) * 100) if known else 50.0
-    else:
-        logo_score = float(_logo_score_to_percent(logo.get("shape_score", 0.0)))
+    logo_score = float(logo_percent(results["logo"]))
 
     # 'not_configured' betekent: er is voor deze taal nog geen geverifieerde
     # officiële zin (zie i18n.LANGUAGE_CONFIG) — dan wordt deze component
@@ -1465,25 +1469,34 @@ def render_score_circle(label: str, percent: int, detail: str = ""):
     st.markdown(html, unsafe_allow_html=True)
 
 
-def _logo_score_to_percent(raw_score: float, threshold: float = 0.20, ceiling: float = 0.45) -> int:
-    """
-    Herschaalt de ruwe logo-matchingscore naar een intuïtief percentage.
+def _logo_score_to_percent(raw_score: float) -> int:
+    """Ruwe vormscore (0-1) als percentage gelijkenis met het officiële logo."""
+    return int(round(max(0.0, min(1.0, raw_score or 0.0)) * 100))
 
-    De ruwe score komt uit randcorrelatie op een sterk gecomprimeerd bereik
-    (zelfs een perfect uitgelijnde, echte match haalt door JPEG-compressie en
-    fijne details meestal maar ~0.25-0.40, tegenover ~0.03-0.15 voor iets dat
-    duidelijk geen logo is) — een gebruiker heeft niets aan dat rauwe getal.
-    Daarom wordt alles ONDER de detectiedrempel afgebeeld op 0-50% (rood/
-    oranje) en alles ER BOVEN op 50-100% (oranje/groen), zodat de kleur
-    van de cirkel altijd overeenkomt met de ✅/❌-uitslag.
+
+def logo_percent(logo: dict) -> int:
     """
-    if raw_score <= 0:
-        return 0
-    if raw_score < threshold:
-        return int(round(50 * (raw_score / threshold)))
-    if raw_score >= ceiling:
+    Eén percentage voor het logo, voor de scorecirkel én het eindpercentage,
+    zodat de kleur altijd klopt met het oordeel:
+      - goedgekeurd: 100 (groen)
+      - gevonden maar afgekeurd: hooguit 35 (rood, zie _score_color), naar
+        rato van het aantal deelcontroles dat wél in orde is
+      - niet gevonden: 0-20
+    """
+    if logo.get("compliant"):
         return 100
-    return int(round(50 + 50 * (raw_score - threshold) / (ceiling - threshold)))
+    if logo.get("found"):
+        checks = [
+            logo.get("gap_uniform"), logo.get("ink_uniform"), logo.get("aspect_ok"),
+            logo.get("official_shape"),
+            None if logo.get("wrong_language") is None else not logo["wrong_language"],
+            None if logo.get("registered_mark") is None else not logo["registered_mark"],
+            None if logo.get("square_box") is None else not logo["square_box"],
+        ]
+        known = [c for c in checks if c is not None]
+        passed = sum(1 for c in known if c)
+        return int(round(35 * passed / len(known))) if known else 20
+    return int(round(20 * min(1.0, (logo.get("shape_score") or 0.0) / LOGO_FOUND_MIN_SCORE)))
 
 
 def _secrets_or_empty():
@@ -1758,12 +1771,11 @@ def main():
         st.markdown(t("mandatory_checks_header", lang))
 
         logo = results["logo"]
-        shape_percent = _logo_score_to_percent(logo["shape_score"])
         ref_label = (
-            t("logo_shape_compared_to", lang, name=logo["reference_name"])
+            t("logo_shape_compared_to", lang, name=LANGUAGES.get(lang, lang))
             if logo["reference_name"] else t("logo_shape_no_candidate", lang)
         )
-        render_score_circle(t("logo_shape_label", lang), shape_percent, ref_label)
+        render_score_circle(t("logo_shape_label", lang), logo_percent(logo), ref_label)
 
         if not logo["found"]:
             st.caption(t("logo_not_found_caption", lang))
@@ -1792,7 +1804,8 @@ def main():
                                   t("logo_language_wrong", lang, other=LANGUAGES.get(other, other or "?")))
             elif logo.get("official_shape") is not None:
                 render_check_line("", t("logo_official_label", lang), bool(logo["official_shape"]),
-                                  t("logo_official_detail", lang, pct=_logo_score_to_percent(logo["shape_score"])))
+                                  t("logo_official_detail", lang, pct=_logo_score_to_percent(logo["shape_score"]),
+                                    min=int(round(LOGO_OFFICIAL_MIN_SCORE * 100))))
             if logo.get("registered_mark") is not None:
                 render_check_line("", t("logo_mark_label", lang), not logo["registered_mark"],
                                   t("logo_mark_wrong", lang) if logo["registered_mark"] else "")
