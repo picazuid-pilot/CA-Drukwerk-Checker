@@ -32,6 +32,7 @@ from PIL import Image
 import cv2
 
 import i18n
+import foutmelder
 from i18n import LANGUAGES, DEFAULT_LANGUAGE, TESSERACT_LANG, get_language_config, t
 
 # ---- Optionele afhankelijkheden -------------------------------------------------
@@ -68,6 +69,7 @@ st.set_page_config(page_title="CA Drukwerk Checker", page_icon="✅", layout="wi
 
 BLEED_TOOL_URL = "https://bleed-cmyk-builderpy-ecaauj8zkjwrhhivxmilqq.streamlit.app/"
 TRANSLATION_REQUEST_EMAIL = "picazuid@gmail.com"
+APP_URL = "https://ca-drukwerk-checker-7r29ys99cuhl82pvp946kc.streamlit.app/"
 
 # Naam waaronder een (optioneel onthouden) API-sleutel in de localStorage van
 # de BROWSER van de gebruiker staat. Nooit op de server: andere bezoekers of
@@ -1183,6 +1185,84 @@ def _logo_score_to_percent(raw_score: float, threshold: float = 0.20, ceiling: f
     return int(round(50 + 50 * (raw_score - threshold) / (ceiling - threshold)))
 
 
+def _secrets_or_empty():
+    try:
+        return st.secrets
+    except Exception:   # geen secrets.toml lokaal
+        return {}
+
+
+def render_error_report(results, lang, uploaded_file):
+    """Foutmelder: de gebruiker meldt dat de checker zich vergist."""
+    file_bytes = uploaded_file.getvalue()
+    file_key = hashlib.sha256(file_bytes).hexdigest()[:16]
+    sent_for = st.session_state.setdefault("_fm_sent", [])
+    something_failed = (not results.get("approved")) or bool(results.get("full_names"))
+
+    st.markdown("---")
+    with st.expander(t("fm_expander", lang),
+                     expanded=st.session_state.get("_fm_open") == file_key):
+        if file_key in sent_for:
+            st.success(t("fm_already_sent", lang))
+            return
+        if len(sent_for) >= foutmelder.MAX_REPORTS_PER_SESSION:
+            st.info(t("fm_limit", lang))
+            return
+        if not something_failed:
+            st.caption(t("fm_all_ok_hint", lang))
+
+        st.caption(t("fm_intro", lang))
+        with st.form(key=f"fm_form_{file_key}"):
+            c_logo = st.checkbox(t("fm_claim_logo", lang), value=not results["logo"].get("compliant", False))
+            c_sent = st.checkbox(
+                t("fm_claim_sentence", lang),
+                value=results["sentence"].get("status") not in ("ok", "not_configured"),
+            )
+            c_contact = st.checkbox(t("fm_claim_contact", lang))
+            c_other = st.checkbox(t("fm_claim_other", lang))
+            note = st.text_area(t("fm_note_label", lang), max_chars=foutmelder.MAX_NOTE_CHARS)
+            if results.get("full_names"):
+                st.warning(t("fm_names_warning", lang, names=", ".join(results["full_names"])))
+            consent = st.checkbox(t("fm_consent", lang, email=foutmelder.DEFAULT_REPORT_EMAIL))
+            submitted = st.form_submit_button(
+                t("fm_submit", lang),
+                on_click=lambda: st.session_state.__setitem__("_fm_open", file_key),
+            )
+
+        if not submitted:
+            return
+        claims = [k for k, v in (("logo", c_logo), ("sentence", c_sent),
+                                 ("contact", c_contact), ("other", c_other)) if v]
+        if not consent:
+            st.error(t("fm_need_consent", lang))
+            return
+        if not claims and not note.strip():
+            st.error(t("fm_need_claim", lang))
+            return
+
+        subject, text, json_text = foutmelder.build_report(
+            results, lang, uploaded_file.name, claims, note, app_url=APP_URL)
+        cfg = foutmelder.get_mail_config(_secrets_or_empty())
+        if cfg is None:
+            st.info(t("fm_manual", lang))
+            st.link_button(t("fm_manual_button", lang),
+                           foutmelder.build_mailto(foutmelder.DEFAULT_REPORT_EMAIL, subject, text))
+            return
+        if len(file_bytes) > foutmelder.MAX_ATTACHMENT_BYTES:
+            st.caption(t("fm_too_big", lang))
+        try:
+            with st.spinner(t("fm_sending", lang)):
+                foutmelder.send_report_email(cfg, subject, text, json_text,
+                                             uploaded_file.name, file_bytes)
+        except Exception:
+            st.error(t("fm_send_failed", lang))
+            st.link_button(t("fm_manual_button", lang),
+                           foutmelder.build_mailto(cfg["to"], subject, text))
+            return
+        sent_for.append(file_key)
+        st.success(t("fm_sent", lang))
+
+
 def main():
     # Taalkeuze staat bovenaan de sidebar en bepaalt de rest van de pagina.
     # Bewaard in session_state zodat de keuze niet terugspringt bij elke rerun.
@@ -1343,8 +1423,20 @@ def main():
             st.image(Image.open(uploaded_file), use_container_width=True)
         uploaded_file.seek(0)
 
-    with st.spinner(t("analyzing_spinner", lang)):
-        results = analyze_file(uploaded_file, lang, ai_config, preloaded=preloaded)
+    # Uitslag per bestand/taal/AI-instelling bewaren: een klik elders op de
+    # pagina (bv. de foutmelder) hoeft dan niet de hele analyse opnieuw te doen.
+    analysis_key = hashlib.sha256(
+        uploaded_file.getvalue()
+        + lang.encode()
+        + json.dumps(ai_config or {}, sort_keys=True).encode()
+    ).hexdigest()
+    cached = st.session_state.get("_analysis_cache")
+    if cached and cached[0] == analysis_key:
+        results = cached[1]
+    else:
+        with st.spinner(t("analyzing_spinner", lang)):
+            results = analyze_file(uploaded_file, lang, ai_config, preloaded=preloaded)
+        st.session_state["_analysis_cache"] = (analysis_key, results)
 
     with col2:
         st.subheader(t("result_header", lang))
@@ -1474,6 +1566,8 @@ def main():
 
         with st.expander(t("debug_ocr_expander", lang)):
             st.text(results.get("ocr_text") or t("debug_ocr_empty", lang))
+
+    render_error_report(results, lang, uploaded_file)
 
 
 if __name__ == "__main__":

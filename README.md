@@ -74,6 +74,44 @@ de app staat een knop die naar **picazuid@gmail.com** verwijst.
 - Snijranden (bleed) t.o.v. standaard papierformaten
 - Verwijst naar de bestaande bleed/CMYK-tool als het bestand nog niet klaar is
 
+## Foutmelder ("Klopt de uitslag niet? Meld het")
+
+Onder de uitslag staat een uitklapblok waarmee een gebruiker kan melden dat
+de checker zich vergist, bijvoorbeeld als het logo of de 6de-Traditie-zin wél
+klopt maar toch wordt afgekeurd. De gebruiker vinkt aan wat volgens hem klopt,
+kan een toelichting geven en moet akkoord geven dat de flyer wordt verstuurd
+(met de waarschuwing dat er geen volledige namen van leden op mogen staan).
+
+De melding gaat per e-mail naar **picazuid@gmail.com** met:
+- de flyer als bijlage (tot 15 MB),
+- `uitslag.json` met de uitslag van elke controle (logoscores, gevonden
+  verschillen in de zin, OCR-tekst),
+- een leesbare samenvatting in de mail zelf.
+
+Maximaal 3 meldingen per sessie, en elke flyer maar één keer. De code staat in
+`foutmelder.py`.
+
+### Instellen (eenmalig)
+1. Zet op het Google-account van picazuid@gmail.com **tweestapsverificatie** aan.
+2. Maak een **app-wachtwoord** aan: Google-account → Beveiliging →
+   App-wachtwoorden (zoek op "app-wachtwoorden"). Je krijgt 16 tekens.
+3. In Streamlit Cloud: de app → **Settings → Secrets**, en plak:
+
+```toml
+[foutmelder]
+smtp_user = "picazuid@gmail.com"
+smtp_password = "abcd efgh ijkl mnop"
+```
+
+4. Opslaan; de app herstart vanzelf.
+
+Zet het wachtwoord **nooit** in de code of op GitHub. Zonder deze instelling
+werkt de melder ook: dan opent de knop een e-mail met de uitslag al ingevuld,
+en voegt de gebruiker de flyer zelf toe.
+
+Optioneel: `to = "ander@adres.nl"` om meldingen naar een ander adres te
+sturen, en `smtp_host`/`smtp_port` voor een andere mailprovider.
+
 ## Het logo: hoe en waarom dit anders werkt dan tekstherkenning
 
 Eerdere versies vergeleken tegen 12 kant-en-klare kleurvarianten (PNG's).
